@@ -1,0 +1,97 @@
+name: CI
+
+# Quality gate. Runs on every PR and every push to main.
+# Nothing gets built into an image or deployed unless this passes first
+# (deploy-backend.yml depends on the same checks via `needs`).
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+# Cancel superseded runs on the same ref to save minutes.
+concurrency:
+  group: "ci-${{ github.ref }}"
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Backend build + tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+
+      # ci (not install) => install exactly what the lockfile pins. Reproducible.
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type-check + build
+        run: npm run build
+
+      # The test suite runs in in-memory mode (no DATABASE_URL => MemStore),
+      # so no Postgres service is needed in CI.
+      - name: Run tests
+        run: npm test
+
+      # Report-only: surfaces known-vulnerable deps without blocking on
+      # transitive issues we can't immediately fix. Flip to a hard gate later.
+      - name: Dependency audit (report)
+        run: npm audit --audit-level=high || true
+
+  web:
+    name: Web build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      # `npm run build` is `tsc && vite build` — a broken type or bad import
+      # fails here instead of silently shipping.
+      - name: Type-check + build
+        run: npm run build
+
+  image-scan:
+    name: Container image vulnerability scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      # Build the production image exactly as the deploy pipeline will,
+      # then scan it. Fails the run on CRITICAL, fixable vulnerabilities.
+      - name: Build image for scanning
+        run: docker build -t covisor-api:scan ./server
+
+      - name: Trivy scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: covisor-api:scan
+          format: table
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
